@@ -1,115 +1,222 @@
 from flask import Flask, request, jsonify
 from flask_cors import CORS
+from scipy.optimize import milp, LinearConstraint, Bounds
 import numpy as np
-from scipy.optimize import linprog
 
 app = Flask(__name__)
 CORS(app)
 
+# ─────────────────────────────────────────────────────────────────────────────
+# DATOS DE LOS PRODUCTOS (paquetes enteros)
+# ─────────────────────────────────────────────────────────────────────────────
+PRODUCTOS = [
+    {
+        "id": "x1",
+        "nombre": "Dinámico",
+        "costo_paquete": 500,
+        "ganancia_paquete": 45,
+        "tasa": "9%",
+        "retiros": "Ilimitados",
+        "descripcion": "Cuenta de alta liquidez con retiros ilimitados."
+    },
+    {
+        "id": "x2",
+        "nombre": "Crecer",
+        "costo_paquete": 1000,
+        "ganancia_paquete": 70,
+        "tasa": "7%",
+        "retiros": "20 por mes",
+        "descripcion": "Equilibrio entre rendimiento y accesibilidad."
+    },
+    {
+        "id": "x3",
+        "nombre": "+Beneficio",
+        "costo_paquete": 1000,
+        "ganancia_paquete": 60,
+        "tasa": "6%",
+        "retiros": "4 por mes",
+        "descripcion": "Producto estable con rendimiento moderado."
+    },
+    {
+        "id": "x4",
+        "nombre": "Superior",
+        "costo_paquete": 1000,
+        "ganancia_paquete": 190,
+        "tasa": "19%",
+        "retiros": "4 por mes",
+        "descripcion": "Alto rendimiento con acceso controlado."
+    },
+    {
+        "id": "x5",
+        "nombre": "Previsor",
+        "costo_paquete": 1000,
+        "ganancia_paquete": 200,
+        "tasa": "20%",
+        "retiros": "4 por mes",
+        "descripcion": "Máxima rentabilidad del portafolio."
+    },
+    {
+        "id": "x6",
+        "nombre": "Platinum",
+        "costo_paquete": 10000,
+        "ganancia_paquete": 1200,
+        "tasa": "12%",
+        "retiros": "No especificados",
+        "descripcion": "Producto premium de alto valor patrimonial."
+    },
+]
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ENDPOINT PRINCIPAL
+# ─────────────────────────────────────────────────────────────────────────────
 @app.route('/api/simplex', methods=['POST'])
 def resolver_simplex():
     datos = request.json
-    capital = float(datos.get('capital', 0))
-    meta = datos.get('meta', 'emergencia')
-    retiros = int(datos.get('retiros', 1))
 
-    # TASAS (Función Objetivo a Maximizar)
-    # x1(Rinde+), x2(Dinámico), x3(Crecer), x4(Beneficio), x5(Superior), x6(Previsor), x7(Platinum), x8(DPF)
-    c = np.array([0.0375, 0.0891, 0.0675, 0.0579, 0.1906, 0.1957, 0.1195, 0.0460])
-    c_opt = -c 
+    # ── Lectura y validación de entradas ──────────────────────────────────────
+    try:
+        capital = float(datos.get('capital', 0))
+        liquidez = float(datos.get('liquidez', 0))
+    except (TypeError, ValueError):
+        return jsonify({"status": "error", "mensaje": "Los valores de capital y liquidez deben ser numéricos."}), 400
 
-    A_ub = []
-    b_ub = []
-    
-    # Restricción: Invertir exactamente el capital total (Igualdad)
-    A_eq = [[1, 1, 1, 1, 1, 1, 1, 1]]
-    b_eq = [capital]
+    if capital <= 0:
+        return jsonify({"status": "error", "mensaje": "El capital disponible debe ser mayor que 0."}), 400
 
-    # Mensajes dinámicos (Fase 3)
-    sugerencia_ventaja = ""
-    restriccion_aplicada = ""
+    if liquidez < 0:
+        return jsonify({"status": "error", "mensaje": "La liquidez mínima no puede ser negativa."}), 400
 
-    # REGLAS DEL NEGOCIO (Fase 2)
-    
-    # 1. Lógica por Meta
-    if meta == 'emergencia':
-        # Mínimo 40% en Módulo A y 30% en Módulo B
-        A_ub.append([-1, -1, 0, 0, 0, 0, 0, 0])
-        b_ub.append(-0.40 * capital)
-        A_ub.append([0, 0, -1, -1, 0, 0, 0, 0])
-        b_ub.append(-0.30 * capital)
-        sugerencia_ventaja = "Hemos detectado que buscas un Fondo de Emergencia. El Simplex priorizó los Módulos A y B para garantizar liquidez inmediata y estabilidad ante imprevistos."
-        
-    elif meta == 'crecimiento':
-        # Obligar al Simplex a diversificar (Máximo 60% en C para no arriesgar todo, Mínimo 40% en C)
-        A_ub.append([0, 0, 0, 0, 1, 1, 0, 0])
-        b_ub.append(0.60 * capital)
-        A_ub.append([0, 0, 0, 0, -1, -1, 0, 0])
-        b_ub.append(-0.40 * capital)
-        sugerencia_ventaja = f"Hemos detectado que buscas crecer rápido, por lo que hemos priorizado el Módulo C. Tu dinero crecerá agresivamente, asignando una gran parte a tasas superiores al 19%."
-        
-    elif meta == 'patrimonio':
-        # Mínimo 50% en Módulo D (Patrimonial)
-        A_ub.append([0, 0, 0, 0, 0, 0, -1, -1])
-        b_ub.append(-0.50 * capital)
-        sugerencia_ventaja = "Gestión de Capital Grande activa. Hemos priorizado el Módulo D (Fondo Platinum y DPF) para proteger tu patrimonio con tasas fijas y estables a largo plazo."
-
-    # 2. Lógica por Retiros (Liquidez)
-    if retiros >= 10: # Frecuente
-        # Forzar liquidez en Módulo A y B
-        A_ub.append([-1, -1, -1, -1, 0, 0, 0, 0])
-        b_ub.append(-0.30 * capital)
-        restriccion_aplicada = f"Para cumplir con tu alta frecuencia de retiros mensuales, el modelo matemático movió obligatoriamente el 30% del capital a los Módulos A y B (Cuentas de Uso Diario y Estratégicas)."
-    elif retiros == 2: # Ocasional
-        A_ub.append([-1, -1, 0, 0, 0, 0, 0, 0])
-        b_ub.append(-0.15 * capital)
-        restriccion_aplicada = "Se aplicó una restricción moderada de liquidez (15% en Módulo A) para permitirte hasta 2 retiros al mes sin penalización."
-    else:
-        restriccion_aplicada = "Al elegir 'Ahorro puro' (0 retiros), el Simplex eliminó las restricciones de liquidez diaria, dándole libertad total al algoritmo para buscar la máxima rentabilidad."
-
-    # 3. Lógica de Capital para Módulo D
-    limites = [(0, None) for _ in range(8)]
-    if capital < 10000:
-        limites[6] = (0, 0) # Bloquea Platinum
-        limites[7] = (0, 0) # Bloquea DPF
-        if meta == 'patrimonio':
-            restriccion_aplicada += " Nota: Como el capital es menor a Bs 10,000, el Módulo D fue bloqueado por políticas del banco."
-
-    # RESOLVER SIMPLEX
-    resultado = linprog(c_opt, A_ub=A_ub, b_ub=b_ub, A_eq=A_eq, b_eq=b_eq, bounds=limites, method='highs')
-
-    if resultado.success:
-        distribucion = np.round(resultado.x, 2)
-        ganancia_maxima = round(-resultado.fun, 2)
-        
-        # Estructurar la tabla detallada (Fase 2)
-        productos_info = [
-            {"modulo": "Módulo A", "nombre": "Cuenta Rinde+", "tasa": "3.75%", "rol": "Liquidez Absoluta"},
-            {"modulo": "Módulo A", "nombre": "Fondo Dinámico", "tasa": "8.91%", "rol": "Motor de Liquidez"},
-            {"modulo": "Módulo B", "nombre": "Fondo Crecer", "tasa": "6.75%", "rol": "Equilibrio Perfecto"},
-            {"modulo": "Módulo B", "nombre": "Fondo +Beneficio", "tasa": "5.79%", "rol": "Estabilidad"},
-            {"modulo": "Módulo C", "nombre": "Fondo Superior", "tasa": "19.06%", "rol": "Crecimiento Rápido"},
-            {"modulo": "Módulo C", "nombre": "Fondo Previsor", "tasa": "19.57%", "rol": "Rentabilidad Máxima"},
-            {"modulo": "Módulo D", "nombre": "Fondo Platinum", "tasa": "11.95%", "rol": "Patrimonial"},
-            {"modulo": "Módulo D", "nombre": "DPF Digital", "tasa": "4.60%", "rol": "Tasa Fija Garantizada"}
-        ]
-
-        detalles_finales = []
-        for i in range(8):
-            if distribucion[i] > 0: # Solo enviamos los que recibieron dinero
-                item = productos_info[i].copy()
-                item["monto"] = distribucion[i]
-                detalles_finales.append(item)
-
+    if liquidez > capital:
         return jsonify({
-            "status": "exito",
-            "ganancia_anual": ganancia_maxima,
-            "sugerencia_ventaja": sugerencia_ventaja,
-            "restriccion_aplicada": restriccion_aplicada,
-            "detalles": detalles_finales
+            "status": "infactible",
+            "mensaje": (
+                f"No existe solución factible: la liquidez mínima requerida "
+                f"(Bs. {liquidez:,.0f}) es mayor que el capital disponible "
+                f"(Bs. {capital:,.0f}). Ajusta los valores e intenta de nuevo."
+            )
+        }), 200
+
+    # ── Modelo de Programación Entera Mixta (MIP) ─────────────────────────────
+    # Variables: X1..X6  (enteras, ≥ 0)
+    # Función objetivo: Maximizar Z = 45X1 + 70X2 + 60X3 + 190X4 + 200X5 + 1200X6
+    # scipy.optimize.milp minimiza, por eso negamos los coeficientes.
+
+    costos    = np.array([p["costo_paquete"]    for p in PRODUCTOS], dtype=float)
+    ganancias = np.array([p["ganancia_paquete"] for p in PRODUCTOS], dtype=float)
+
+    c_obj = -ganancias  # negamos para maximizar
+
+    # ── Restricciones lineales ────────────────────────────────────────────────
+    # 1) Capital:   500X1 + 1000X2 + 1000X3 + 1000X4 + 1000X5 + 10000X6 ≤ C
+    # 2) Liquidez:  500X1 + 1000X2 ≥ L   →  -500X1 - 1000X2 ≤ -L
+    # 3) Platinum:  X6 ≤ 1
+
+    A = np.array([
+        [ 500, 1000, 1000, 1000, 1000, 10000],   # capital
+        [-500, -1000,   0,    0,    0,     0],    # liquidez (negada)
+        [   0,    0,    0,    0,    0,     1],    # platinum
+    ], dtype=float)
+
+    b_lower = np.array([-np.inf, -np.inf, -np.inf])
+    b_upper = np.array([capital, -liquidez, 1.0])
+
+    constraints = LinearConstraint(A, b_lower, b_upper)
+
+    # ── Límites de variables (≥ 0, sin cota superior) ────────────────────────
+    bounds = Bounds(lb=np.zeros(6), ub=np.full(6, np.inf))
+
+    # ── Integrality: 1 = variable entera ─────────────────────────────────────
+    integrality = np.ones(6)
+
+    resultado = milp(
+        c=c_obj,
+        constraints=constraints,
+        integrality=integrality,
+        bounds=bounds
+    )
+
+    # ── Verificar factibilidad ────────────────────────────────────────────────
+    if not resultado.success:
+        return jsonify({
+            "status": "infactible",
+            "mensaje": (
+                "El modelo no encontró una solución factible con los datos ingresados. "
+                "Verifica que el capital sea suficiente para cumplir la liquidez mínima."
+            )
+        }), 200
+
+    # ── Extraer solución ──────────────────────────────────────────────────────
+    paquetes = np.round(resultado.x).astype(int)  # garantizar enteros
+    ganancia_maxima = int(round(-resultado.fun))
+
+    capital_utilizado = int(np.dot(costos, paquetes))
+    capital_sobrante  = int(capital) - capital_utilizado
+    liquidez_obtenida = int(paquetes[0] * 500 + paquetes[1] * 1000)
+
+    # ── Construir detalle por producto ────────────────────────────────────────
+    detalles = []
+    for i, prod in enumerate(PRODUCTOS):
+        detalles.append({
+            "nombre":           prod["nombre"],
+            "tasa":             prod["tasa"],
+            "retiros":          prod["retiros"],
+            "costo_paquete":    prod["costo_paquete"],
+            "ganancia_paquete": prod["ganancia_paquete"],
+            "paquetes":         int(paquetes[i]),
+            "capital_invertido": int(paquetes[i] * prod["costo_paquete"]),
+            "ganancia_producto": int(paquetes[i] * prod["ganancia_paquete"]),
         })
+
+    # ── Generar conclusión académica ──────────────────────────────────────────
+    productos_activos = [d for d in detalles if d["paquetes"] > 0]
+    nombres_activos   = [d["nombre"] for d in productos_activos]
+
+    if len(nombres_activos) == 0:
+        conclusion = "El algoritmo no asignó paquetes. Revisa los parámetros ingresados."
+    elif len(nombres_activos) == 1:
+        p = productos_activos[0]
+        conclusion = (
+            f"El algoritmo Simplex seleccionó únicamente el producto {p['nombre']} "
+            f"con {p['paquetes']} paquete(s), ya que ofrece la mayor ganancia por unidad "
+            f"de capital dentro de las restricciones establecidas."
+        )
     else:
-        return jsonify({"status": "error", "mensaje": "El modelo no encontró una solución factible."}), 400
+        # Identificar el producto de liquidez y el de mayor ganancia
+        prod_liquidez = next((d for d in productos_activos if d["nombre"] in ["Dinámico", "Crecer"]), None)
+        prod_max      = max(productos_activos, key=lambda d: d["ganancia_paquete"])
+
+        if prod_liquidez and prod_liquidez["nombre"] != prod_max["nombre"]:
+            conclusion = (
+                f"El modelo asignó {prod_liquidez['paquetes']} paquete(s) de "
+                f"{prod_liquidez['nombre']} para satisfacer la liquidez mínima requerida "
+                f"de Bs. {liquidez:,.0f}, y destinó el capital restante a "
+                f"{prod_max['paquetes']} paquete(s) de {prod_max['nombre']} "
+                f"(tasa {prod_max['tasa']}), que ofrece la mayor ganancia por paquete "
+                f"(Bs. {prod_max['ganancia_paquete']}). "
+                f"Esta combinación maximiza Z = Bs. {ganancia_maxima:,} cumpliendo "
+                f"todas las restricciones del modelo."
+            )
+        else:
+            nombres_str = ", ".join(nombres_activos)
+            conclusion = (
+                f"El algoritmo distribuyó el capital entre los productos: {nombres_str}. "
+                f"Esta combinación maximiza la ganancia total a Bs. {ganancia_maxima:,} "
+                f"respetando el capital disponible, la liquidez mínima y la restricción "
+                f"de un solo paquete Platinum."
+            )
+
+    return jsonify({
+        "status": "exito",
+        "capital_disponible":  int(capital),
+        "capital_utilizado":   capital_utilizado,
+        "capital_sobrante":    capital_sobrante,
+        "liquidez_requerida":  int(liquidez),
+        "liquidez_obtenida":   liquidez_obtenida,
+        "ganancia_maxima":     ganancia_maxima,
+        "detalles":            detalles,
+        "conclusion":          conclusion,
+    })
+
 
 if __name__ == '__main__':
     app.run(debug=True, port=5000)
